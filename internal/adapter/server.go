@@ -341,7 +341,7 @@ func (a *Server) reader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer a.cache.release(entry)
-	if b.Primary.ID != file || entry.Book.Revision != rev {
+	if entry.FileID != file || entry.Book.Revision != rev {
 		a.error(w, r, fail("EPUB_VERSION_MISMATCH", 409), true)
 		return
 	}
@@ -369,12 +369,14 @@ func containsMethod(methods, method string) bool {
 	return false
 }
 func (a *Server) readerBook(b grimmory.Book, e *cached, bound store.Binding, index *int) map[string]any {
-	raw := a.syncURL(b.ID, b.Primary.ID, e.Book.Revision)
+	raw := a.syncURL(b.ID, e.FileID, e.Book.Revision)
 	v := map[string]any{"bookUrl": raw, "tocUrl": raw, "origin": "loc_book", "originName": fmt.Sprintf("grimmory-%d.epub", b.ID), "name": b.Name(), "author": strings.Join(b.Metadata.Authors, ", "), "intro": b.Metadata.Description, "coverUrl": fmt.Sprintf("%s/books/%d/cover", a.Config.PublicURL, b.ID), "kind": "EPUB", "type": 0, "totalChapterNum": len(e.Book.Chapters), "latestChapterTitle": e.Book.Chapters[len(e.Book.Chapters)-1].Title, "canUpdate": false}
 	if index != nil {
 		v["durChapterIndex"] = *index
 		v["durChapterTitle"] = e.Book.Chapters[*index].Title
-		v["durChapterTime"] = bound.PositionTime
+		if bound.PositionTime > 0 {
+			v["durChapterTime"] = bound.PositionTime
+		}
 		v["durChapterPos"] = 0
 	}
 	return v
@@ -491,8 +493,7 @@ func (a *Server) download(w http.ResponseWriter, r *http.Request) {
 		a.error(w, r, e, false)
 		return
 	}
-	f, e := fresh.UniqueEPUB()
-	if e != nil || f.ID != b.Primary.ID {
+	if _, e = fresh.EPUBFile(entry.FileID); e != nil {
 		a.error(w, r, fail("BOOK_FILES_CHANGED", 409), false)
 		return
 	}
@@ -626,8 +627,13 @@ func (a *Server) opds(w http.ResponseWriter, r *http.Request) {
 			a.error(w, r, e, false)
 			return
 		}
-		if _, e = b.UniqueEPUB(); e != nil {
-			continue
+		if _, e = a.selectedEPUB(r.Context(), b); e != nil {
+			_, status := publicError(e)
+			if status == 409 {
+				continue
+			}
+			a.error(w, r, e, false)
+			return
 		}
 		entry := atomEntry{ID: fmt.Sprintf("urn:grimmory:%s:book:%d", a.instance, b.ID), Title: b.Name(), Updated: feed.Updated, Summary: b.Metadata.Description}
 		entry.Author.Name = strings.Join(b.Metadata.Authors, ", ")
@@ -672,7 +678,7 @@ func (a *Server) status(w http.ResponseWriter, r *http.Request) {
 		a.error(w, r, e, false)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"username": u.Username, "canDownload": u.Permissions.Admin || u.Permissions.Download, "readerURL": a.Config.PublicURL, "opdsURL": a.Config.PublicURL + "/opds", "books": bindings, "contract": "唯一主 EPUB、同一内容版本，自动采用有效的已有进度，仅支持 Grimmory Web 和 Adapter 的正常进度更新；位置无效、时间不明或版本变化时暂停。"})
+	writeJSON(w, 200, map[string]any{"username": u.Username, "canDownload": u.Permissions.Admin || u.Permissions.Download, "readerURL": a.Config.PublicURL, "opdsURL": a.Config.PublicURL + "/opds", "books": bindings, "contract": "只同步固定选定的 EPUB，允许其他格式共存；按 CFI、href、百分比、开头恢复。位置数据无效、内容版本变化或写入结果不确定时暂停；阅读时间缺失时不伪造时间。"})
 }
 
 // Exported only for a CLI readiness probe; credentials are never part of its URL.

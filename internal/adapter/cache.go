@@ -19,6 +19,7 @@ import (
 
 type cached struct {
 	Book                  *epub.Book
+	FileID                int64
 	Source, Derived, ETag string
 	Bytes                 int64
 	Memory                int64
@@ -72,14 +73,14 @@ func (c *cache) makeRoom(required, memory int64) bool {
 	return true
 }
 
-// The v3.5.0 content endpoint has no strong ETag. Last-Modified/size alone cannot
+// v3.5.0 content downloads have no strong ETag. Last-Modified/size alone cannot
 // prove unchanged content, so hash a streamed GET on each sync operation. Parsing
 // and derivation are reused for identical bytes. No direct NAS access is needed.
 func (a *Server) content(ctx context.Context, s store.Session, b grimmory.Book) (*cached, error) {
-	f, e := b.UniqueEPUB()
+	f, e := a.selectedEPUB(ctx, b)
 	if e != nil {
 		a.DB.Invalidate(ctx, b.ID, "BOOK_FILES_CHANGED")
-		return nil, fail("UNSUPPORTED_BOOK_FILES", 409)
+		return nil, e
 	}
 	select {
 	case a.cache.slots <- struct{}{}:
@@ -87,7 +88,12 @@ func (a *Server) content(ctx context.Context, s store.Session, b grimmory.Book) 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	resp, e := a.upstream(ctx, s, "GET", fmt.Sprintf("/api/v1/books/%d/content", b.ID), nil)
+	primary := b.Primary != nil && b.Primary.ID == f.ID
+	endpoint := fmt.Sprintf("/api/v1/books/%d/content", b.ID)
+	if !primary {
+		endpoint = fmt.Sprintf("/api/v1/books/%d/files/%d/download", b.ID, f.ID)
+	}
+	resp, e := a.upstream(ctx, s, "GET", endpoint, nil)
 	if e != nil {
 		return nil, e
 	}
@@ -119,6 +125,21 @@ func (a *Server) content(ctx context.Context, s store.Session, b grimmory.Book) 
 	if resp.ContentLength >= 0 && resp.ContentLength != n {
 		return nil, fail("INCOMPLETE_EPUB_TRANSFER", 503)
 	}
+	if primary {
+		// The main content endpoint has no file-ID selector. A concurrent primary
+		// switch makes its bytes ambiguous; retry using the selected file's route.
+		fresh, err := a.book(ctx, s, b.ID)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = fresh.EPUBFile(f.ID); err != nil {
+			a.DB.Invalidate(ctx, b.ID, "BOOK_FILES_CHANGED")
+			return nil, fail("BOOK_FILES_CHANGED", 409)
+		}
+		if fresh.Primary == nil || fresh.Primary.ID != f.ID {
+			return nil, fail("BOOK_FILES_CHANGED", 409)
+		}
+	}
 	sourceHash := hex.EncodeToString(hash.Sum(nil))
 	revision := epub.Revision(sourceHash)
 	old, exists, e := a.DB.Revision(ctx, b.ID)
@@ -130,14 +151,15 @@ func (a *Server) content(ctx context.Context, s store.Session, b grimmory.Book) 
 			return nil, e
 		}
 	}
-	if e = a.DB.SaveRevision(ctx, store.Revision{BookID: b.ID, FileID: f.ID, Revision: revision, SourceHash: sourceHash}); e != nil {
-		return nil, e
-	}
+	currentRevision := store.Revision{BookID: b.ID, FileID: f.ID, Revision: revision, SourceHash: sourceHash}
 	// Include book/file identity: identical files in different books need distinct metadata.
 	key := fmt.Sprintf("%d-%d-%s", b.ID, f.ID, revision)
 	a.cache.mu.Lock()
 	defer a.cache.mu.Unlock()
 	if entry := a.cache.entries[key]; entry != nil {
+		if e = a.DB.SaveRevision(ctx, currentRevision); e != nil {
+			return nil, e
+		}
 		entry.Refs++
 		entry.Used = time.Now()
 		return entry, nil
@@ -180,7 +202,7 @@ func (a *Server) content(ctx context.Context, s store.Session, b grimmory.Book) 
 	if e = os.Rename(temp, permanent); e != nil {
 		return nil, e
 	}
-	entry := &cached{Book: parsed, Source: permanent, Derived: derived, Bytes: n + info.Size(), Memory: memory, Used: time.Now(), Refs: 1}
+	entry := &cached{Book: parsed, FileID: f.ID, Source: permanent, Derived: derived, Bytes: n + info.Size(), Memory: memory, Used: time.Now(), Refs: 1}
 	file, e := os.Open(derived)
 	if e != nil {
 		os.Remove(permanent)
@@ -194,9 +216,30 @@ func (a *Server) content(ctx context.Context, s store.Session, b grimmory.Book) 
 		return nil, e
 	}
 	entry.ETag = "\"" + hex.EncodeToString(dh.Sum(nil)) + "\""
+	// A failed first parse/build must not permanently select an unusable file.
+	if e = a.DB.SaveRevision(ctx, currentRevision); e != nil {
+		os.Remove(permanent)
+		return nil, e
+	}
 	a.cache.entries[key] = entry
 	keep = true
 	return entry, nil
+}
+
+func (a *Server) selectedEPUB(ctx context.Context, b grimmory.Book) (grimmory.File, error) {
+	previous, exists, err := a.DB.Revision(ctx, b.ID)
+	if err != nil {
+		return grimmory.File{}, err
+	}
+	preferred := int64(0)
+	if exists {
+		preferred = previous.FileID
+	}
+	f, err := b.EPUBFile(preferred)
+	if err != nil {
+		return f, fail(err.Error(), 409)
+	}
+	return f, nil
 }
 
 func (c *cache) cleanup() {

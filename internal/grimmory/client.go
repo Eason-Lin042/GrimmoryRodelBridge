@@ -77,34 +77,37 @@ func (b Book) Name() string {
 	}
 	return b.Title
 }
-func (b Book) UniqueEPUB() (File, error) {
-	if b.Primary == nil || b.Primary.ID <= 0 || !strings.EqualFold(b.Primary.Type, "EPUB") {
-		return File{}, fmt.Errorf("UNSUPPORTED_BOOK_FILES")
+
+// EPUBFile keeps an existing selection; the first acquisition prefers the
+// primary EPUB, then the lowest alternative EPUB ID. Supplementary attachments
+// are not reader formats, even if their filename happens to end in .epub.
+func (b Book) EPUBFile(preferred int64) (File, error) {
+	valid := func(f File) bool {
+		return b.ID > 0 && f.ID > 0 && f.BookID == b.ID && strings.EqualFold(f.Type, "EPUB")
 	}
-	seen := map[int64]bool{b.Primary.ID: true}
-	for _, f := range append(append([]File{}, b.Alternatives...), b.Supplementary...) {
-		if f.ID == b.Primary.ID {
+	if b.Primary != nil && valid(*b.Primary) && (preferred == 0 || b.Primary.ID == preferred) {
+		return *b.Primary, nil
+	}
+	var selected File
+	for _, f := range b.Alternatives {
+		if !valid(f) {
 			continue
 		}
-		if f.IsBook || f.Type != "" {
-			seen[f.ID] = true
+		if preferred != 0 {
+			if f.ID == preferred {
+				return f, nil
+			}
+		} else if selected.ID == 0 || f.ID < selected.ID {
+			selected = f
 		}
 	}
-	if len(seen) != 1 || b.Primary.BookID != b.ID {
+	if preferred != 0 {
+		return File{}, fmt.Errorf("BOOK_FILES_CHANGED")
+	}
+	if selected.ID == 0 {
 		return File{}, fmt.Errorf("UNSUPPORTED_BOOK_FILES")
 	}
-	return *b.Primary, nil
-}
-func (b Book) Conflicting() bool {
-	for _, v := range []json.RawMessage{b.PDF, b.CBX, b.Audio, b.KO, b.Kobo} {
-		if len(v) > 0 && string(v) != "null" {
-			return true
-		}
-	}
-	return false
-}
-func (b Book) NoHistory() bool {
-	return b.EPUB == nil && !b.Conflicting() && b.LastRead == nil && b.Finished == nil && (b.Status == "" || b.Status == "UNSET" || b.Status == "UNREAD")
+	return selected, nil
 }
 
 type FileProgress struct {

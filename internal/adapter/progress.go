@@ -42,82 +42,102 @@ func (a *Server) parseSync(raw string) (book, file int64, rev string, err error)
 	}
 	return book, file, rev, nil
 }
-func positionHash(p *grimmory.Progress) string {
+func positionHash(p any) string {
 	data, _ := json.Marshal(p)
 	h := sha256.Sum256(data)
 	return hex.EncodeToString(h[:])
 }
-func progressChapter(p *grimmory.Progress, book *epub.Book) (int, error) {
-	if p == nil {
-		return 0, fail("PROGRESS_SOURCE_UNKNOWN", 409)
+
+type restoredProgress struct {
+	Chapter int
+	Present bool
+	Hash    string
+	CFI     string // Only a validated, single-chapter CFI can be preserved on save.
+	Percent float64
+}
+
+// Match Grimmory's priority: a missing field falls through, an invalid selected
+// position does not. Lower-priority fields can contain another format's values.
+func resolveProgress(p *grimmory.Progress, book *epub.Book) (restoredProgress, error) {
+	var result restoredProgress
+	var key struct {
+		Kind       string
+		CFI        string
+		Position   epub.Position
+		Percentage float64
 	}
-	if p.Percent != nil && (math.IsNaN(*p.Percent) || math.IsInf(*p.Percent, 0) || *p.Percent < 0 || *p.Percent > 100) {
-		return 0, fail("INVALID_PROGRESS_PERCENT", 409)
+	if p == nil {
+		return result, nil // No cloud position; the reader's default is the start.
 	}
 	if p.CFI != "" {
-		i, e := book.CFIChapter(p.CFI)
+		start, end, e := book.CFIRange(p.CFI)
 		if e != nil {
-			// A real Foliate spread may start in the previous chapter and end
-			// inside the current one. An exact navigation anchor contained in
-			// that validated viewport disambiguates chapter-level restoration.
-			// This does not authorize preserving a cross-chapter CFI on save.
-			start, end, rangeErr := book.CFIRange(p.CFI)
-			if rangeErr == nil && strings.Contains(p.Href, "#") {
-				point, hrefErr := book.HrefPosition(p.Href)
-				if hrefErr == nil && point.Spine == start.Spine && point.Offset >= start.Offset && point.Offset <= end.Offset {
-					if index, chapterErr := book.ChapterAt(point); chapterErr == nil {
-						return index, nil
-					}
-				}
-			}
-			return 0, fail("INVALID_PROGRESS_CFI", 409)
+			return result, fail("INVALID_PROGRESS_CFI", 409)
 		}
-		if p.Href != "" {
-			point, e := book.HrefPosition(p.Href)
+		index, e := book.ChapterAt(start)
+		endIndex, endErr := book.ChapterAt(end)
+		if e != nil || endErr != nil {
+			return result, fail("INVALID_PROGRESS_CFI", 409)
+		}
+		point := start
+		key.Kind, key.CFI = "cfi", p.CFI
+		result.CFI = p.CFI
+		if endIndex != index {
+			// Foliate viewport ranges may span chapters. A contained exact anchor
+			// disambiguates the chapter, but that range must not be written back.
+			point, e = book.HrefPosition(p.Href)
+			if e != nil || !strings.Contains(p.Href, "#") || point.Spine != start.Spine || point.Offset < start.Offset || point.Offset > end.Offset {
+				return result, fail("INVALID_PROGRESS_CFI", 409)
+			}
+			index, e = book.ChapterAt(point)
 			if e != nil {
-				return 0, fail("INVALID_PROGRESS_HREF", 409)
-			} // A document-only href identifies a section, not necessarily its first chapter.
-			if point.Spine != book.Chapters[i].Spine {
-				return 0, fail("CONFLICTING_PROGRESS_POSITION", 409)
+				return result, fail("INVALID_PROGRESS_CFI", 409)
 			}
-			if strings.Contains(p.Href, "#") {
-				j, e := book.ChapterAt(point)
-				if e != nil || i != j {
-					return 0, fail("CONFLICTING_PROGRESS_POSITION", 409)
-				}
-			}
+			key.Position = point
+			result.CFI = ""
 		}
-		return i, nil
-	}
-	if p.Href != "" {
+		result.Chapter = index
+		result.Percent, e = book.PositionPercent(point)
+		if e != nil {
+			return result, fail("INVALID_PROGRESS_CFI", 409)
+		}
+	} else if p.Href != "" {
 		point, e := book.HrefPosition(p.Href)
 		if e != nil {
-			return 0, fail("INVALID_PROGRESS_HREF", 409)
+			return result, fail("INVALID_PROGRESS_HREF", 409)
 		}
 		if p.InSection != nil {
 			if math.IsNaN(*p.InSection) || math.IsInf(*p.InSection, 0) || *p.InSection < 0 || *p.InSection > 100 {
-				return 0, fail("INVALID_SECTION_PROGRESS", 409)
+				return result, fail("INVALID_SECTION_PROGRESS", 409)
 			}
 			if *p.InSection > 0 {
 				if strings.Contains(p.Href, "#") {
-					return 0, fail("AMBIGUOUS_FRAGMENT_PROGRESS", 409)
+					return result, fail("AMBIGUOUS_FRAGMENT_PROGRESS", 409)
 				}
 				point.Offset = int(float64(book.Docs[book.Sections[point.Spine].Path].PositionSize) * (*p.InSection) / 100)
 			}
 		}
-		i, e := book.ChapterAt(point)
+		result.Chapter, e = book.ChapterAt(point)
 		if e != nil {
-			return 0, fail("INVALID_PROGRESS_POSITION", 409)
+			return result, fail("INVALID_PROGRESS_POSITION", 409)
 		}
-		return i, nil
-	}
-	if p.Percent != nil {
-		i, e := book.PercentChapter(*p.Percent)
-		if e == nil {
-			return i, nil
+		result.Percent, e = book.PositionPercent(point)
+		if e != nil {
+			return result, fail("INVALID_PROGRESS_POSITION", 409)
 		}
+		key.Kind, key.Position = "href", point
+	} else if p.Percent != nil {
+		index, e := book.PercentChapter(*p.Percent)
+		if e != nil {
+			return result, fail("INVALID_PROGRESS_PERCENT", 409)
+		}
+		result.Chapter, result.Percent = index, *p.Percent
+		key.Kind, key.Percentage = "percentage", *p.Percent
+	} else {
+		return result, nil
 	}
-	return 0, fail("PROGRESS_SOURCE_UNKNOWN", 409)
+	result.Present, result.Hash = true, positionHash(key)
+	return result, nil
 }
 func (a *Server) pause(ctx context.Context, binding store.Binding, code string) error {
 	binding.State, binding.Code = "paused", code
@@ -127,12 +147,17 @@ func (a *Server) pause(ctx context.Context, binding store.Binding, code string) 
 	return fail(code, 409)
 }
 
-// eligibility adopts valid existing progress under the single-EPUB contract;
-// Grimmory does not supply file-level provenance. Only the obsolete historical
-// pause can recover automatically, never a reset or a previously used binding.
-// History is adopted on reads, so the first save cannot overwrite it unseen.
+func progressTime(b grimmory.Book) int64 {
+	if b.LastRead != nil && b.LastRead.UnixMilli() > 0 {
+		return b.LastRead.UnixMilli()
+	}
+	return 0
+}
+
+// Adopt Grimmory's aggregate EPUB position on reads. A first save must not
+// overwrite history that this device has not yet fetched through the adapter.
 func (a *Server) eligibility(ctx context.Context, s store.Session, b grimmory.Book, entry *cached, adoptHistory bool) (store.Binding, *int, error) {
-	f, e := b.UniqueEPUB()
+	f, e := b.EPUBFile(entry.FileID)
 	if e != nil {
 		return store.Binding{}, nil, fail("UNSUPPORTED_BOOK_FILES", 409)
 	}
@@ -146,68 +171,61 @@ func (a *Server) eligibility(ctx context.Context, s store.Session, b grimmory.Bo
 	if exists && (bound.FileID != f.ID || bound.Revision != entry.Book.Revision) {
 		return bound, nil, a.pause(ctx, bound, "EPUB_VERSION_CHANGED")
 	}
-	legacyHistory := bound.State == "paused" && bound.Code == "HISTORICAL_PROGRESS_UNBOUND" && bound.PositionHash == "" && bound.PositionTime == 0 && bound.LastSuccess == 0
-	if legacyHistory {
-		bound.State, bound.Code = "new", ""
+	dirty := !exists
+	legacyHistory := bound.Code == "HISTORICAL_PROGRESS_UNBOUND" && bound.PositionHash == "" && bound.PositionTime == 0 && bound.LastSuccess == 0
+	if bound.State == "paused" && (legacyHistory || store.RecoverablePause(bound.Code)) {
+		bound.State, bound.Code = "bound", ""
+		if bound.PositionHash == "" && bound.LastSuccess == 0 {
+			bound.State = "new"
+		}
+		dirty = true
 	}
 	if bound.State == "paused" {
 		return bound, nil, fail(bound.Code, 409)
 	}
-	if b.Conflicting() {
-		return bound, nil, a.pause(ctx, bound, "PROGRESS_SOURCE_UNKNOWN")
-	}
 	if bound.State == "pending" {
 		return bound, nil, a.pause(ctx, bound, "INCOMPLETE_BINDING_WRITE")
 	}
-	if bound.State == "new" && b.NoHistory() && !legacyHistory {
-		if e = a.DB.SaveBinding(ctx, bound); e != nil {
-			return bound, nil, e
-		}
-		return bound, nil, nil
-	}
-	if b.EPUB == nil {
-		if bound.State == "new" {
-			return bound, nil, a.pause(ctx, bound, "PROGRESS_SOURCE_UNKNOWN")
-		}
-		return bound, nil, a.pause(ctx, bound, "UPSTREAM_PROGRESS_RESET")
-	}
-	index, e := progressChapter(b.EPUB, entry.Book)
+	position, e := resolveProgress(b.EPUB, entry.Book)
 	if e != nil {
 		code, _ := publicError(e)
 		return bound, nil, a.pause(ctx, bound, code)
 	}
-	if bound.State == "new" {
-		if b.LastRead == nil || b.LastRead.UnixMilli() <= 0 {
-			return bound, nil, a.pause(ctx, bound, "PROGRESS_TIME_UNKNOWN")
+	if !position.Present {
+		// Default to the beginning without publishing a fictitious cloud update.
+		// No EPUB history remains distinct from an explicit position at chapter 0.
+		if bound.State != "new" || bound.PositionHash != "" || bound.PositionTime != 0 {
+			bound.State, bound.PositionHash, bound.PositionTime = "new", "", 0
+			dirty = true
 		}
-		if !adoptHistory {
-			return bound, nil, fail("UPSTREAM_PROGRESS_AVAILABLE", 409)
+	} else {
+		if bound.State == "new" {
+			if !adoptHistory {
+				return bound, nil, fail("UPSTREAM_PROGRESS_AVAILABLE", 409)
+			}
+			bound.State = "bound"
+			dirty = true
 		}
-		bound.State, bound.Code = "bound", ""
-	}
-	hash := positionHash(b.EPUB)
-	if hash != bound.PositionHash {
-		if b.LastRead == nil || b.LastRead.UnixMilli() <= 0 {
-			return bound, nil, a.pause(ctx, bound, "PROGRESS_TIME_UNKNOWN")
+		if position.Hash != bound.PositionHash {
+			// lastReadTime is book-wide. It is useful as the observed update time,
+			// not proof of file provenance or a strictly increasing position clock.
+			bound.PositionHash, bound.PositionTime = position.Hash, progressTime(b)
+			dirty = true
 		}
-		if b.LastRead.UnixMilli() <= bound.PositionTime {
-			return bound, nil, a.pause(ctx, bound, "PROGRESS_TIME_AMBIGUOUS")
-		}
-		bound.PositionHash, bound.PositionTime = hash, b.LastRead.UnixMilli()
-		if e = a.DB.SaveBinding(ctx, bound); e != nil {
-			return bound, nil, e
-		}
-	}
-	if bound.PositionTime <= 0 {
-		return bound, nil, a.pause(ctx, bound, "PROGRESS_TIME_UNKNOWN")
 	}
 	if bound.Code != "" {
 		bound.Code = ""
+		dirty = true
+	}
+	if dirty {
 		if e = a.DB.SaveBinding(ctx, bound); e != nil {
 			return bound, nil, e
 		}
 	}
-	return bound, &index, nil
+	if !position.Present {
+		return bound, nil, nil
+	}
+	return bound, &position.Chapter, nil
 }
 
 func (a *Server) saveProgress(ctx context.Context, s store.Session, raw string, index int) (result error) {
@@ -228,10 +246,10 @@ func (a *Server) saveProgress(ctx context.Context, s store.Session, raw string, 
 	if e != nil {
 		return e
 	}
-	f, e := b.UniqueEPUB()
+	f, e := a.selectedEPUB(ctx, b)
 	if e != nil {
 		a.DB.Invalidate(ctx, id, "BOOK_FILES_CHANGED")
-		return fail("UNSUPPORTED_BOOK_FILES", 409)
+		return e
 	}
 	if f.ID != file {
 		return fail("EPUB_VERSION_MISMATCH", 409)
@@ -241,7 +259,7 @@ func (a *Server) saveProgress(ctx context.Context, s store.Session, raw string, 
 		return e
 	}
 	defer a.cache.release(entry)
-	if entry.Book.Revision != revision {
+	if entry.FileID != file || entry.Book.Revision != revision {
 		return fail("EPUB_VERSION_MISMATCH", 409)
 	}
 	if index < 0 || index >= len(entry.Book.Chapters) {
@@ -253,8 +271,7 @@ func (a *Server) saveProgress(ctx context.Context, s store.Session, raw string, 
 	if e != nil {
 		return e
 	}
-	f, e = b.UniqueEPUB()
-	if e != nil || f.ID != file {
+	if _, e = b.EPUBFile(file); e != nil {
 		a.DB.Invalidate(ctx, id, "BOOK_FILES_CHANGED")
 		return fail("BOOK_FILES_CHANGED", 409)
 	}
@@ -264,15 +281,17 @@ func (a *Server) saveProgress(ctx context.Context, s store.Session, raw string, 
 	}
 	chapter := entry.Book.Chapters[index]
 	write := grimmory.WriteProgress{BookID: id, File: grimmory.FileProgress{FileID: file, Href: chapter.Href, Percent: chapter.Percent}}
-	if b.EPUB != nil && b.EPUB.CFI != "" {
-		if i, e := entry.Book.CFIChapter(b.EPUB.CFI); e == nil && i == index && b.EPUB.Percent != nil {
-			cfi := b.EPUB.CFI
-			write.File.CFI = &cfi
-			write.File.Percent = *b.EPUB.Percent
-			if b.EPUB.TTS != "" {
-				tts := b.EPUB.TTS
-				write.File.TTS = &tts
-			}
+	current, e := resolveProgress(b.EPUB, entry.Book)
+	if e != nil {
+		return e
+	}
+	if current.CFI != "" && current.Chapter == index {
+		cfi := current.CFI
+		write.File.CFI = &cfi
+		write.File.Percent = math.Min(99.4, current.Percent)
+		if b.EPUB.TTS != "" {
+			tts := b.EPUB.TTS
+			write.File.TTS = &tts
 		}
 	}
 	if math.IsNaN(write.File.Percent) || math.IsInf(write.File.Percent, 0) || write.File.Percent < 0 || write.File.Percent > 100 {
@@ -296,22 +315,28 @@ func (a *Server) saveProgress(ctx context.Context, s store.Session, raw string, 
 		a.DB.SaveBinding(ctx, bound)
 		return e
 	}
-	rf, e := readback.UniqueEPUB()
-	if e != nil || rf.ID != file || readback.Conflicting() {
+	if _, e = readback.EPUBFile(file); e != nil {
 		return a.pause(ctx, bound, "WRITE_READBACK_MISMATCH")
 	}
-	resolved, e := progressChapter(readback.EPUB, entry.Book)
-	if e != nil || resolved != index || readback.LastRead == nil || readback.LastRead.UnixMilli() <= 0 {
+	resolved, e := resolveProgress(readback.EPUB, entry.Book)
+	if e != nil || !resolved.Present || resolved.Chapter != index {
 		return a.pause(ctx, bound, "WRITE_READBACK_MISMATCH")
 	}
-	// Initial binding must read back the fields just written. A racing Web save is
-	// left untouched and pauses enrollment instead of being overwritten again.
-	if previousState == "new" && (readback.EPUB.Href != write.File.Href || (write.File.CFI == nil && readback.EPUB.CFI != "") || readback.EPUB.Percent == nil || math.Abs(*readback.EPUB.Percent-write.File.Percent) > 0.051 || readback.EPUB.InSection != nil || readback.EPUB.TTS != "") {
-		return a.pause(ctx, bound, "INITIAL_BINDING_RACE")
+	// Compare the effective position on enrollment, not an accompanying shared
+	// percentage. A racing Web position still must not be overwritten again.
+	if previousState == "new" {
+		expected := &grimmory.Progress{Href: write.File.Href, Percent: &write.File.Percent}
+		if write.File.CFI != nil {
+			expected.CFI = *write.File.CFI
+		}
+		wanted, err := resolveProgress(expected, entry.Book)
+		if err != nil || resolved.Hash != wanted.Hash {
+			return a.pause(ctx, bound, "INITIAL_BINDING_RACE")
+		}
 	}
 	bound.State, bound.Code = "bound", ""
-	bound.PositionHash = positionHash(readback.EPUB)
-	bound.PositionTime = readback.LastRead.UnixMilli()
+	bound.PositionHash = resolved.Hash
+	bound.PositionTime = progressTime(readback)
 	bound.LastSuccess = store.Now()
 	return a.DB.SaveBinding(ctx, bound)
 }

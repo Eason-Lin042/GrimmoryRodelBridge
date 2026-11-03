@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -181,8 +183,31 @@ func (s *Store) SaveBinding(ctx context.Context, b Binding) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO bindings(user_id,book_id,file_id,revision,state,position_hash,position_time,last_success,code) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,book_id) DO UPDATE SET file_id=excluded.file_id,revision=excluded.revision,state=excluded.state,position_hash=excluded.position_hash,position_time=excluded.position_time,last_success=excluded.last_success,code=excluded.code`, b.UserID, b.BookID, b.FileID, b.Revision, b.State, b.PositionHash, b.PositionTime, b.LastSuccess, b.Code)
 	return err
 }
+
+var recoverablePauses = []string{
+	"BOOK_FILES_CHANGED", "UNSUPPORTED_BOOK_FILES", "PROGRESS_SOURCE_UNKNOWN",
+	"PROGRESS_TIME_UNKNOWN", "PROGRESS_TIME_AMBIGUOUS", "UPSTREAM_PROGRESS_RESET",
+	"INVALID_PROGRESS_CFI", "INVALID_PROGRESS_HREF", "INVALID_PROGRESS_POSITION",
+	"CONFLICTING_PROGRESS_POSITION", "INVALID_PROGRESS_PERCENT",
+	"INVALID_SECTION_PROGRESS", "AMBIGUOUS_FRAGMENT_PROGRESS",
+}
+
+func RecoverablePause(code string) bool { return slices.Contains(recoverablePauses, code) }
+
 func (s *Store) Invalidate(ctx context.Context, book int64, code string) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE bindings SET state='paused',code=? WHERE book_id=?", code, book)
+	// Preserve pending/uncertain writes. An observed content change must still
+	// upgrade recoverable pauses, even if the original bytes later reappear.
+	condition := "state NOT IN ('paused','pending')"
+	args := []any{code, book}
+	if code == "EPUB_VERSION_CHANGED" {
+		placeholders := make([]string, 0, len(recoverablePauses)+1)
+		for _, reason := range append(slices.Clone(recoverablePauses), "HISTORICAL_PROGRESS_UNBOUND") {
+			placeholders = append(placeholders, "?")
+			args = append(args, reason)
+		}
+		condition += " OR (state='paused' AND code IN (" + strings.Join(placeholders, ",") + "))"
+	}
+	_, err := s.db.ExecContext(ctx, "UPDATE bindings SET state='paused',code=? WHERE book_id=? AND ("+condition+")", args...)
 	return err
 }
 func (s *Store) RecordFailure(ctx context.Context, user, book int64, code string) error {

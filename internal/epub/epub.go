@@ -632,6 +632,31 @@ func (b *Book) PercentChapter(percent float64) (int, error) {
 	return index, nil
 }
 
+// PositionPercent estimates progress using the same spine sizes and DOM weights
+// as navigation chapters. It does not trust Grimmory's shared format percentage.
+func (b *Book) PositionPercent(p Position) (float64, error) {
+	if _, e := b.ChapterAt(p); e != nil {
+		return 0, e
+	}
+	var total, before float64
+	for i, section := range b.Sections {
+		if section.Linear {
+			total += float64(section.Size)
+			if i < p.Spine {
+				before += float64(section.Size)
+			}
+		}
+	}
+	if total == 0 {
+		return 0, fmt.Errorf("EMPTY_EPUB_CONTENT")
+	}
+	section := b.Sections[p.Spine]
+	if section.Linear {
+		before += float64(section.Size) * float64(p.Offset) / float64(b.Docs[section.Path].PositionSize)
+	}
+	return math.Min(100, math.Max(0, 100*before/total)), nil
+}
+
 type edit struct {
 	start, end int
 	text       string

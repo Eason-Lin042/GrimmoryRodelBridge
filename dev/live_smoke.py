@@ -113,8 +113,8 @@ def main():
     assert reader_book()["durChapterIndex"] == 1
     print("First chapter write, real persisted readback and binding: passed", flush=True)
     # Same file-level payload used by the Web reader; this is real REST, not UI automation.
-    # MariaDB's upstream progress columns have second precision. A position change
-    # within that second is intentionally ambiguous to the adapter's time contract.
+    # Keep this baseline update distinct in the upstream timestamp. Immediate
+    # cross-format writes are exercised separately by live_native_rules.py.
     time.sleep(1.1)
     cfi = "epubcfi(/6/4!/4/2[c2]/2/1:1)"
     request(UPSTREAM, "/api/v1/books/progress", dict(bookId=book_id, fileProgress=dict(

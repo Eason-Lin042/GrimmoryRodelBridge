@@ -27,7 +27,7 @@ test("static page keys and dynamic status/error keys have complete translations"
     for (const key of [...keys, ...Object.values(states), ...Object.values(errorKeys)]) {
         for (const locale of locales) assert(translate(key, locale));
     }
-    assert.match(errorMessage("PROGRESS_TIME_AMBIGUOUS", "en"), /same-second/);
+    assert.match(errorMessage("PROGRESS_TIME_AMBIGUOUS", "en"), /earlier version.*Refresh/i);
     assert.match(errorMessage("NEED_LOGIN", "en", "login"), /username or password/);
     assert.match(errorMessage("NEED_LOGIN", "zh-CN"), /会话/);
     assert.match(errorMessage("UPSTREAM_PROGRESS_AVAILABLE", "en"), /load it before saving/);

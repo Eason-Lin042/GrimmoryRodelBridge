@@ -39,6 +39,12 @@ type mockGrimmory struct {
 	refreshes       int
 	content         []byte
 	extra           bool
+	extraEPUB       bool
+	primaryFile     int64
+	removeEPUB      bool
+	switchOnContent int64
+	contentPaths    []string
+	percentShift    float64
 	failRead        bool
 	race            bool
 	clock           time.Time
@@ -55,9 +61,28 @@ func (m *mockGrimmory) tokens(user int64) grimmory.Tokens {
 }
 func (m *mockGrimmory) book(id int64) grimmory.Book {
 	u := m.users[id]
-	b := grimmory.Book{ID: 42, Title: "Synthetic", Primary: &grimmory.File{ID: 901, BookID: 42, Type: "EPUB", IsBook: true}, Metadata: grimmory.Metadata{Title: "Synthetic", Authors: []string{"Author"}}, EPUB: u.progress, PDF: u.pdf, LastRead: u.last}
-	if m.extra {
-		b.Alternatives = []grimmory.File{{ID: 902, BookID: 42, Type: "PDF", IsBook: true}}
+	b := grimmory.Book{ID: 42, Title: "Synthetic", Metadata: grimmory.Metadata{Title: "Synthetic", Authors: []string{"Author"}}, EPUB: u.progress, PDF: u.pdf, LastRead: u.last}
+	files := []grimmory.File{}
+	if !m.removeEPUB {
+		files = append(files, grimmory.File{ID: 901, BookID: 42, Type: "EPUB", IsBook: true})
+	}
+	if m.extra || m.primaryFile == 902 {
+		files = append(files, grimmory.File{ID: 902, BookID: 42, Type: "PDF", IsBook: true})
+	}
+	if m.extraEPUB || m.primaryFile == 903 {
+		files = append(files, grimmory.File{ID: 903, BookID: 42, Type: "EPUB", IsBook: true})
+	}
+	primary := m.primaryFile
+	if primary == 0 {
+		primary = 901
+	}
+	for _, f := range files {
+		if f.ID == primary {
+			copy := f
+			b.Primary = &copy
+		} else {
+			b.Alternatives = append(b.Alternatives, f)
+		}
 	}
 	return b
 }
@@ -124,12 +149,33 @@ func (m *mockGrimmory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respond(m.book(id))
-	case "/api/v1/books/42/content":
+	case "/api/v1/books/42/content", "/api/v1/books/42/files/901/download", "/api/v1/books/42/files/903/download":
 		if u.blocked {
 			w.WriteHeader(403)
 			return
 		}
-		w.Header().Set("Content-Type", "application/epub+zip")
+		m.contentPaths = append(m.contentPaths, r.URL.Path)
+		if m.switchOnContent != 0 && strings.HasSuffix(r.URL.Path, "/content") {
+			m.primaryFile, m.switchOnContent = m.switchOnContent, 0
+		}
+		book := m.book(id)
+		if !strings.HasSuffix(r.URL.Path, "/content") {
+			fileID := int64(901)
+			if strings.Contains(r.URL.Path, "/903/") {
+				fileID = 903
+			}
+			if _, err := book.EPUBFile(fileID); err != nil || book.Primary != nil && book.Primary.ID == fileID {
+				w.WriteHeader(400) // Grimmory's additional-file route rejects the primary.
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.(http.Flusher).Flush() // The additional-file response has no Content-Length.
+		} else if book.Primary != nil && book.Primary.Type == "PDF" {
+			w.Write([]byte("%PDF-synthetic"))
+			return
+		} else {
+			w.Header().Set("Content-Type", "application/epub+zip")
+		}
 		w.Header().Set("Last-Modified", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Format(http.TimeFormat))
 		w.Write(m.content)
 	case "/api/v1/books/progress":
@@ -146,9 +192,11 @@ func (m *mockGrimmory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if in.File.CFI != nil {
 			cfi = *in.File.CFI
 		}
-		percent := in.File.Percent
+		percent := in.File.Percent + m.percentShift
 		if m.race {
-			percent += 5
+			// A real Web save can replace the initial chapter anchor with a fine
+			// CFI in the same chapter. A shared percentage change alone is benign.
+			cfi = "epubcfi(/6/2[ref-a]!/4/4/4/1:4)"
 		}
 		u.progress = &grimmory.Progress{CFI: cfi, Href: in.File.Href, Percent: &percent, InSection: in.File.InSection}
 		w.WriteHeader(204)
@@ -312,7 +360,7 @@ func TestEndToEndProgressPermissionsAndRange(t *testing.T) {
 	r.m.mu.Lock()
 	write := r.m.writes[len(r.m.writes)-1]
 	r.m.mu.Unlock()
-	if write.File.CFI == nil || write.File.Percent != 44.5 {
+	if write.File.CFI == nil || *write.File.CFI != "epubcfi(/6/2[ref-a]!/4/4/4/1:4)" || write.File.Percent <= 0 || write.File.Percent >= 75 {
 		t.Fatal("same chapter lost precise progress")
 	}
 	assertCode(t, r.save(alice, identity, 2), 200)
@@ -393,7 +441,7 @@ func TestAdoptsExistingGrimmoryProgress(t *testing.T) {
 				t.Fatal("adopted book missing from shelf", shelf.Body.String(), e)
 			}
 			bound, exists, e := r.a.DB.Binding(context.Background(), 1, 42)
-			if e != nil || !exists || bound.State != "bound" || bound.Code != "" || bound.FileID != 901 || bound.PositionHash != before || bound.PositionTime != stamp.UnixMilli() || bound.LastSuccess != 0 {
+			if e != nil || !exists || bound.State != "bound" || bound.Code != "" || bound.FileID != 901 || bound.PositionHash == "" || bound.PositionTime != stamp.UnixMilli() || bound.LastSuccess != 0 {
 				t.Fatalf("incorrect adopted binding: %+v %v", bound, e)
 			}
 			if len(r.m.writes) != 0 || positionHash(r.m.users[1].progress) != before || !r.m.users[1].last.Equal(stamp) {
@@ -461,28 +509,20 @@ func TestFirstSaveCannotOverwriteUnadoptedProgress(t *testing.T) {
 
 func TestUnboundProgressMustBeValid(t *testing.T) {
 	stamp := time.Date(2025, 6, 2, 3, 4, 5, 0, time.UTC)
-	epoch := time.Unix(0, 0)
 	valid := &grimmory.Progress{Href: "OPS/Text/a.xhtml#two", Percent: number(40)}
 	for _, tc := range []struct {
 		name, code string
 		progress   *grimmory.Progress
 		time       *time.Time
-		pdf        json.RawMessage
 	}{
-		{name: "missing-position", code: "PROGRESS_SOURCE_UNKNOWN", time: &stamp},
-		{name: "empty-position", code: "PROGRESS_SOURCE_UNKNOWN", progress: &grimmory.Progress{}, time: &stamp},
-		{name: "missing-time", code: "PROGRESS_TIME_UNKNOWN", progress: valid},
-		{name: "nonpositive-time", code: "PROGRESS_TIME_UNKNOWN", progress: valid, time: &epoch},
 		{name: "invalid-cfi", code: "INVALID_PROGRESS_CFI", progress: &grimmory.Progress{CFI: "invalid", Href: valid.Href}, time: &stamp},
 		{name: "invalid-href", code: "INVALID_PROGRESS_HREF", progress: &grimmory.Progress{Href: "OPS/Text/a.xhtml#missing"}, time: &stamp},
-		{name: "conflicting-position", code: "CONFLICTING_PROGRESS_POSITION", progress: &grimmory.Progress{CFI: "epubcfi(/6/2[ref-a]!/4/4/4/1:4)", Href: "OPS/Text/b.xhtml#three"}, time: &stamp},
-		{name: "invalid-percent", code: "INVALID_PROGRESS_PERCENT", progress: &grimmory.Progress{Href: valid.Href, Percent: number(101)}, time: &stamp},
-		{name: "other-format-progress", code: "PROGRESS_SOURCE_UNKNOWN", progress: valid, time: &stamp, pdf: json.RawMessage(`{"page":2}`)},
+		{name: "invalid-percent", code: "INVALID_PROGRESS_PERCENT", progress: &grimmory.Progress{Percent: number(101)}, time: &stamp},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig(t)
 			token := r.login(t, "alice")
-			r.m.users[1].progress, r.m.users[1].last, r.m.users[1].pdf = tc.progress, tc.time, tc.pdf
+			r.m.users[1].progress, r.m.users[1].last = tc.progress, tc.time
 			before := positionHash(tc.progress)
 			identity, download := r.acquire(t, token)
 			if download.Header().Get("X-Adapter-Sync-Status") != tc.code {
@@ -513,10 +553,15 @@ func TestLegacyHistoricalPauseRecovery(t *testing.T) {
 		{name: "position-hash", code: "HISTORICAL_PROGRESS_UNBOUND", change: func(b *store.Binding) { b.PositionHash = "previously-used" }},
 		{name: "position-time", code: "HISTORICAL_PROGRESS_UNBOUND", change: func(b *store.Binding) { b.PositionTime = 1 }},
 		{name: "successful-save", code: "HISTORICAL_PROGRESS_UNBOUND", change: func(b *store.Binding) { b.LastSuccess = 1 }},
-		{name: "reset-pause", code: "UPSTREAM_PROGRESS_RESET", change: func(b *store.Binding) { b.Code = "UPSTREAM_PROGRESS_RESET" }},
-		{name: "time-pause", code: "PROGRESS_TIME_AMBIGUOUS", change: func(b *store.Binding) { b.Code = "PROGRESS_TIME_AMBIGUOUS" }},
+		{name: "reset-pause", change: func(b *store.Binding) { b.Code = "UPSTREAM_PROGRESS_RESET" }},
+		{name: "time-pause", change: func(b *store.Binding) { b.Code = "PROGRESS_TIME_AMBIGUOUS" }},
+		{name: "format-pause", change: func(b *store.Binding) { b.Code = "BOOK_FILES_CHANGED" }},
+		{name: "previously-used-time-pause", change: func(b *store.Binding) {
+			b.Code, b.PositionHash, b.PositionTime, b.LastSuccess = "PROGRESS_TIME_AMBIGUOUS", "old-position", 1, 1
+		}},
 		{name: "pending-write", code: "INCOMPLETE_BINDING_WRITE", change: func(b *store.Binding) { b.State = "pending" }},
-		{name: "cleared-history", code: "PROGRESS_SOURCE_UNKNOWN", noHistory: true},
+		{name: "uncertain-write", code: "UPSTREAM_WRITE_UNCONFIRMED", change: func(b *store.Binding) { b.Code = "UPSTREAM_WRITE_UNCONFIRMED" }},
+		{name: "cleared-history", noHistory: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig(t)
@@ -540,7 +585,14 @@ func TestLegacyHistoricalPauseRecovery(t *testing.T) {
 			}
 			response := r.request("GET", "/reader3/getShelfBook?url="+url.QueryEscape(identity), token, nil, nil)
 			if tc.code == "" {
-				assertReaderProgress(t, response, 1, stamp)
+				if tc.noHistory {
+					assertCode(t, response, 200)
+					if strings.Contains(response.Body.String(), "durChapter") {
+						t.Fatal("missing history became a cloud update", response.Body.String())
+					}
+				} else {
+					assertReaderProgress(t, response, 1, stamp)
+				}
 			} else {
 				assertCode(t, response, 409)
 				if !strings.Contains(response.Body.String(), tc.code) {
@@ -555,7 +607,7 @@ func TestLegacyHistoricalPauseRecovery(t *testing.T) {
 	}
 }
 
-func TestVersionChangesAndResetNeverWrite(t *testing.T) {
+func TestVersionChangesAndProgressReset(t *testing.T) {
 	t.Run("revision", func(t *testing.T) {
 		r := newRig(t)
 		token := r.login(t, "alice")
@@ -584,11 +636,11 @@ func TestVersionChangesAndResetNeverWrite(t *testing.T) {
 		r.m.mu.Lock()
 		r.m.extra = true
 		r.m.mu.Unlock()
-		assertCode(t, r.save(token, identity, 0), 409)
+		assertCode(t, r.save(token, identity, 0), 200)
 		r.m.mu.Lock()
 		defer r.m.mu.Unlock()
-		if len(r.m.writes) != 0 {
-			t.Fatal("multi-file write")
+		if len(r.m.writes) != 1 || r.m.writes[0].File.FileID != 901 {
+			t.Fatal("other formats prevented the selected EPUB save")
 		}
 	})
 	t.Run("reset", func(t *testing.T) {
@@ -600,11 +652,16 @@ func TestVersionChangesAndResetNeverWrite(t *testing.T) {
 		r.m.users[1].progress = nil
 		r.m.users[1].last = nil
 		r.m.mu.Unlock()
-		assertCode(t, r.save(token, identity, 0), 409)
+		response := r.request("GET", "/reader3/getShelfBook?url="+url.QueryEscape(identity), token, nil, nil)
+		assertCode(t, response, 200)
+		if strings.Contains(response.Body.String(), "durChapter") {
+			t.Fatal("cleared progress became a fabricated cloud chapter", response.Body.String())
+		}
 		bound, _, _ := r.a.DB.Binding(context.Background(), 1, 42)
-		if bound.Code != "UPSTREAM_PROGRESS_RESET" {
+		if bound.State != "new" || bound.PositionHash != "" || bound.PositionTime != 0 || len(r.m.writes) != 1 {
 			t.Fatal(bound)
 		}
+		assertCode(t, r.save(token, identity, 0), 200)
 	})
 }
 
