@@ -88,6 +88,9 @@ def main():
     basic = base64.b64encode((account["username"] + ":" + adapter_token).encode()).decode()
     auth = {"Authorization": "Basic " + basic}
     feed = ET.fromstring(request(ADAPTER, "/opds", headers=auth)[1])
+    catalog_url = next(entry.find("{*}link").attrib["href"] for entry in feed.findall("{*}entry")
+                       if entry.find("{*}title").text == "All Books")
+    feed = ET.fromstring(request(ADAPTER, urllib.parse.urlsplit(catalog_url).path, headers=auth)[1])
     assert any(entry.find("{*}id").text.endswith(f":book:{book_id}") for entry in feed.findall("{*}entry"))
     status, derived, headers = request(ADAPTER, f"/books/{book_id}/epub", headers=auth)
     assert status == 200 and "X-Adapter-Sync-Status" not in headers

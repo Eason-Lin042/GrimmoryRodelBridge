@@ -88,7 +88,7 @@ func TestSelectedEPUBSurvivesPrimaryChanges(t *testing.T) {
 			r := newRig(t)
 			token := r.login(t, "alice")
 			r.m.primaryFile, r.m.extra, r.m.extraEPUB = initial, true, true
-			feed := r.request("GET", "/opds", token, nil, nil)
+			feed := r.request("GET", "/opds/catalog", token, nil, nil)
 			assertCode(t, feed, 200)
 			if !strings.Contains(feed.Body.String(), "/books/42/epub") {
 				t.Fatal("mixed-format book missing from OPDS")
@@ -113,6 +113,11 @@ func TestSelectedEPUBSurvivesPrimaryChanges(t *testing.T) {
 				t.Fatal("progress written to a different file")
 			}
 			r.m.removeEPUB = true // Another EPUB still exists; do not silently select it.
+			feed = r.request("GET", "/opds/catalog", token, nil, nil)
+			assertCode(t, feed, 200)
+			if !strings.Contains(feed.Body.String(), "/books/42/epub") {
+				t.Fatal("sync pause incorrectly removed a book that still has EPUB")
+			}
 			assertCode(t, r.save(token, identity, 0), 409)
 			if len(r.m.writes) != 1 {
 				t.Fatal("removed selection was replaced during a save")
@@ -143,7 +148,7 @@ func TestBooksWithoutEPUBRemainExcluded(t *testing.T) {
 	r := newRig(t)
 	token := r.login(t, "alice")
 	r.m.primaryFile, r.m.removeEPUB = 902, true
-	feed := r.request("GET", "/opds", token, nil, nil)
+	feed := r.request("GET", "/opds/catalog", token, nil, nil)
 	assertCode(t, feed, 200)
 	if strings.Contains(feed.Body.String(), "/books/42/epub") {
 		t.Fatal("PDF-only book was advertised as a synchronizable EPUB")

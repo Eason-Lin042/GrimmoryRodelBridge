@@ -40,13 +40,27 @@ type Progress struct {
 	TTS       string   `json:"ttsPositionCfi"`
 }
 type Metadata struct {
-	Title       string   `json:"title"`
-	Authors     []string `json:"authors"`
-	Description string   `json:"description"`
-	Language    string   `json:"language"`
+	Title             string     `json:"title"`
+	Authors           []string   `json:"authors"`
+	Description       string     `json:"description"`
+	Language          string     `json:"language"`
+	Publisher         string     `json:"publisher"`
+	Categories        []string   `json:"categories"`
+	ISBN10            string     `json:"isbn10"`
+	Series            string     `json:"seriesName"`
+	SeriesNumber      *float64   `json:"seriesNumber"`
+	CoverUpdated      *time.Time `json:"coverUpdatedOn"`
+	AudioCoverUpdated *time.Time `json:"audiobookCoverUpdatedOn"`
+}
+type Collection struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	UserID int64  `json:"userId"`
 }
 type Book struct {
 	ID            int64           `json:"id"`
+	LibraryID     int64           `json:"libraryId"`
+	Shelves       []Collection    `json:"shelves"`
 	Title         string          `json:"title"`
 	Primary       *File           `json:"primaryFile"`
 	Alternatives  []File          `json:"alternativeFormats"`
@@ -66,8 +80,9 @@ type Book struct {
 type Page struct {
 	Content []Book `json:"content"`
 	Page    struct {
-		Number     int `json:"number"`
-		TotalPages int `json:"totalPages"`
+		Number        int   `json:"number"`
+		TotalPages    int   `json:"totalPages"`
+		TotalElements int64 `json:"totalElements"`
 	} `json:"page"`
 }
 

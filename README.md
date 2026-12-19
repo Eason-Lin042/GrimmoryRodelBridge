@@ -96,6 +96,10 @@ In Windows PowerShell, set the same variables using `$env:VARIABLE='value'` and 
 
 Use your Grimmory password to sign in to the web page, and the device token as the OPDS password. Generate a separate token for each device. Closing the browser does not revoke the session; selecting "Revoke this device token" does.
 
+The OPDS home provides All Books, Recently Added, Libraries, Shelves, Magic Shelves, Authors, Series and Surprise Me, plus search. It only lists books with a primary or alternative EPUB, and offers one EPUB download per book. Metadata includes separate authors, publisher, language, categories, ISBN, series order, covers and thumbnails. Supplementary EPUB attachments and PDF-only books are excluded.
+
+The bridge uses your existing Grimmory login: enabling Grimmory's native OPDS server, creating an OPDS account, and granting `canAccessOpds` are unnecessary. Grimmory's book access and content restrictions still apply; downloads require `canDownload` or admin. Navigation metadata may take up to 30 seconds to update. Current visible book IDs and collection access are checked on navigation requests; downloads and progress always recheck access. Author/series directories are complete even above 100 values. Pages start at zero, default to 50 entries and accept at most 100; `/opds?page=N` retains the old flat catalog entry point.
+
 ## Configuration
 
 | Environment variable | Default | Description |

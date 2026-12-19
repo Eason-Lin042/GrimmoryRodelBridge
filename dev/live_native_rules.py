@@ -17,8 +17,8 @@ import zipfile
 from live_smoke import ADAPTER, DATA, UPSTREAM, request
 
 
-def pdf_sample():
-    content = b"BT /F1 20 Tf 40 720 Td (Isolated adapter PDF test) Tj ET"
+def pdf_sample(book_id=0):
+    content = f"BT /F1 20 Tf 40 720 Td (Isolated adapter PDF test {book_id}) Tj ET".encode()
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -44,7 +44,7 @@ def upload_pdf(book_id, token):
     raw = (
         f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="adapter-native-test.pdf"\r\n'
         "Content-Type: application/pdf\r\n\r\n"
-    ).encode() + pdf_sample() + f"\r\n--{boundary}--\r\n".encode()
+    ).encode() + pdf_sample(book_id) + f"\r\n--{boundary}--\r\n".encode()
     req = urllib.request.Request(
         f"{UPSTREAM}/api/v1/books/{book_id}/files?isBook=true&bookType=PDF",
         raw,
@@ -102,7 +102,7 @@ def main():
         book = detail()
         assert book["primaryFile"]["id"] == file_id
         assert any(f["id"] == pdf_id for f in book["alternativeFormats"])
-        feed = ET.fromstring(request(ADAPTER, "/opds", token=token)[1])
+        feed = ET.fromstring(request(ADAPTER, "/opds/catalog", token=token)[1])
         assert any(entry.find("{*}id").text.endswith(f":book:{book_id}") for entry in feed.findall("{*}entry"))
         _, acquired, headers = request(ADAPTER, f"/books/{book_id}/epub", token=token)
         assert not headers.get("X-Adapter-Sync-Status")

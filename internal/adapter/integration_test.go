@@ -48,6 +48,7 @@ type mockGrimmory struct {
 	failRead        bool
 	race            bool
 	clock           time.Time
+	catalog         *catalogFixture
 }
 
 func newMock() *mockGrimmory {
@@ -125,18 +126,24 @@ func (m *mockGrimmory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)
 		return
 	}
+	if m.catalog != nil && m.catalog.serve(w, r, id, u, respond) {
+		return
+	}
 	switch r.URL.Path {
 	case "/api/v1/users/me":
 		respond(map[string]any{"id": id, "username": u.name, "permissions": map[string]bool{"admin": u.admin, "canDownload": u.download, "canAccessOpds": u.opds}})
 	case "/api/v1/books/page":
-		if !r.URL.Query().Has("sort") || r.URL.Query().Get("sort") != "" {
+		order := r.URL.Query().Get("sort")
+		if !r.URL.Query().Has("sort") || order != "" && order != "-addedOn" && order != "random" {
 			w.WriteHeader(400) // v3.5.0 reserves 'id' as its implicit tiebreaker.
 			return
 		}
 		p := grimmory.Page{}
 		p.Page.TotalPages = 1
-		if !u.blocked {
+		_, epubErr := m.book(id).EPUBFile(0)
+		if !u.blocked && (!r.URL.Query().Has("facet") || epubErr == nil) {
 			p.Content = []grimmory.Book{m.book(id)}
+			p.Page.TotalElements = 1
 		}
 		respond(p)
 	case "/api/v1/books/42":
@@ -323,7 +330,7 @@ func TestEndToEndProgressPermissionsAndRange(t *testing.T) {
 	r := newRig(t)
 	alice := r.login(t, "alice")
 	// canAccessOpds=false does not gate this adapter, while canDownload does.
-	feed := r.request("GET", "/opds", alice, nil, nil)
+	feed := r.request("GET", "/opds/catalog", alice, nil, nil)
 	assertCode(t, feed, 200)
 	if !strings.Contains(feed.Body.String(), "/books/42/epub") {
 		t.Fatal("missing acquisition link")

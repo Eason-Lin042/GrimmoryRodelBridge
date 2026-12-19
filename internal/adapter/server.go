@@ -4,7 +4,6 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
-	"encoding/xml"
 	"fmt"
 	"io"
 	"log/slog"
@@ -36,6 +35,7 @@ type Server struct {
 	Log                  *slog.Logger
 	instance             string
 	cache                *cache
+	catalog              catalogCache
 	authLocks, bookLocks [64]sync.Mutex
 	rateMu               sync.Mutex
 	attempts             map[string]attempt
@@ -90,6 +90,7 @@ func (a *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /opds/", a.opds)
 	mux.HandleFunc("GET /books/{id}/epub", a.download)
 	mux.HandleFunc("GET /books/{id}/cover", a.cover)
+	mux.HandleFunc("GET /books/{id}/thumbnail", a.cover)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -539,10 +540,22 @@ func (a *Server) cover(w http.ResponseWriter, r *http.Request) {
 		a.error(w, r, e, false)
 		return
 	}
-	resp, e := a.upstream(r.Context(), s, "GET", fmt.Sprintf("/api/v1/media/book/%d/cover", id), nil)
+	media := "cover"
+	if strings.HasSuffix(r.URL.Path, "/thumbnail") {
+		media = "thumbnail"
+	}
+	resp, e := a.upstream(r.Context(), s, "GET", fmt.Sprintf("/api/v1/media/book/%d/%s", id, media), nil)
 	if e != nil {
 		a.error(w, r, e, false)
 		return
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		resp.Body.Close()
+		resp, e = a.upstream(r.Context(), s, "GET", fmt.Sprintf("/api/v1/media/book/%d/audiobook-%s", id, media), nil)
+		if e != nil {
+			a.error(w, r, e, false)
+			return
+		}
 	}
 	if resp.StatusCode != 200 {
 		e = grimmory.Decode(resp, nil)
@@ -562,91 +575,6 @@ func (a *Server) cover(w http.ResponseWriter, r *http.Request) {
 	io.Copy(w, io.LimitReader(resp.Body, 16<<20))
 }
 
-type atomLink struct {
-	Rel  string `xml:"rel,attr"`
-	Href string `xml:"href,attr"`
-	Type string `xml:"type,attr,omitempty"`
-}
-type atomEntry struct {
-	ID      string `xml:"id"`
-	Title   string `xml:"title"`
-	Updated string `xml:"updated"`
-	Author  struct {
-		Name string `xml:"name"`
-	} `xml:"author"`
-	Summary string     `xml:"summary"`
-	Links   []atomLink `xml:"link"`
-}
-type atomFeed struct {
-	XMLName xml.Name    `xml:"http://www.w3.org/2005/Atom feed"`
-	ID      string      `xml:"id"`
-	Title   string      `xml:"title"`
-	Updated string      `xml:"updated"`
-	Links   []atomLink  `xml:"link"`
-	Entries []atomEntry `xml:"entry"`
-}
-
-const atomType = "application/atom+xml;profile=opds-catalog;kind=acquisition"
-
-func (a *Server) opds(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/opds" && r.URL.Path != "/opds/" {
-		http.NotFound(w, r)
-		return
-	}
-	s, e := a.authenticate(r)
-	if e != nil {
-		w.Header().Set("WWW-Authenticate", `Basic realm="GrimmoryRodelBridge"`)
-		a.error(w, r, e, false)
-		return
-	}
-	number := 0
-	if v := r.URL.Query().Get("page"); v != "" {
-		number, e = strconv.Atoi(v)
-		if e != nil || number < 0 || number >= 10000 {
-			a.error(w, r, fail("INVALID_PAGE", 400), false)
-			return
-		}
-	}
-	page, e := a.page(r.Context(), s, number)
-	if e != nil {
-		a.error(w, r, e, false)
-		return
-	}
-	// Keep the existing feed identity so a branding change does not create a new catalog.
-	feed := atomFeed{ID: "urn:grimmory-adapter:" + a.instance, Title: "GrimmoryRodelBridge", Updated: time.Now().UTC().Format(time.RFC3339), Links: []atomLink{{Rel: "self", Href: fmt.Sprintf("%s/opds?page=%d", a.Config.PublicURL, number), Type: atomType}, {Rel: "start", Href: a.Config.PublicURL + "/opds", Type: atomType}}}
-	if number+1 < page.Page.TotalPages {
-		feed.Links = append(feed.Links, atomLink{Rel: "next", Href: fmt.Sprintf("%s/opds?page=%d", a.Config.PublicURL, number+1), Type: atomType})
-	}
-	for _, listed := range page.Content { // Details perform Grimmory's content-restriction access check.
-		b, e := a.book(r.Context(), s, listed.ID)
-		if e != nil {
-			_, status := publicError(e)
-			if status == 403 || status == 404 {
-				continue
-			}
-			a.error(w, r, e, false)
-			return
-		}
-		if _, e = a.selectedEPUB(r.Context(), b); e != nil {
-			_, status := publicError(e)
-			if status == 409 {
-				continue
-			}
-			a.error(w, r, e, false)
-			return
-		}
-		entry := atomEntry{ID: fmt.Sprintf("urn:grimmory:%s:book:%d", a.instance, b.ID), Title: b.Name(), Updated: feed.Updated, Summary: b.Metadata.Description}
-		entry.Author.Name = strings.Join(b.Metadata.Authors, ", ")
-		entry.Links = []atomLink{{Rel: "http://opds-spec.org/acquisition", Href: fmt.Sprintf("%s/books/%d/epub", a.Config.PublicURL, b.ID), Type: "application/epub+zip"}, {Rel: "http://opds-spec.org/image", Href: fmt.Sprintf("%s/books/%d/cover", a.Config.PublicURL, b.ID), Type: "image/jpeg"}}
-		if b.Added != nil {
-			entry.Updated = b.Added.UTC().Format(time.RFC3339)
-		}
-		feed.Entries = append(feed.Entries, entry)
-	}
-	w.Header().Set("Content-Type", atomType+";charset=utf-8")
-	w.Write([]byte(xml.Header))
-	xml.NewEncoder(w).Encode(feed)
-}
 func (a *Server) webFile(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/")
 	if name == "" {
